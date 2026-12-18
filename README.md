@@ -22,6 +22,7 @@
 - **年度用电热力图**：用电统计卡片的「日历」tab 展示最近一年的每日充电量（GitHub 贡献图风格，保留 365 天）
 - **BLE 连接质量评估**：实时评分（0-100），包含解密率、通知响应、连接稳定性等指标
 - **充电完成通知**：通过 MQTT 推送充电完成事件，支持 HA 自动化
+- **Webhook / WebSocket 数据出口**：定时向一个或多个 HTTP(S) 端点推送充电器快照，或启动一个或多个独立端口的 WebSocket 服务端提供实时数据
 - **环境检查**：`check_env.sh` 一键检查系统兼容性
 
 ## 系统要求
@@ -100,7 +101,8 @@ cp config.yaml.example config.yaml
 - 巴法云语音开关**一行一个**：自定义显示名 + 绑定到哪台设备 + 哪个端口（多设备时
   每台设备的开关可以各起各的名字）；「按设备生成」一次铺开 N 台 × 5 个开关
 - 从配置里删掉的语音开关会在下次启动时一并从巴法云云端删除（不留按了没反应的死开关）
-- 敏感信息（Token、BLE Key、密码）自动脱敏显示
+- Webhook / WebSocket 在线配置：一行一个推送目标/服务端，支持设备过滤、自定义请求头、启用开关与周期；保存后随服务重启生效
+- 敏感信息（Token、BLE Key、密码、Webhook 鉴权请求头）自动脱敏显示
 - 保存后自动重启服务
 
 ### 方式二：手动配置
@@ -203,6 +205,84 @@ docker compose up -d
 - 解密成功率、通知响应性、连接稳定性、5 分钟内重连次数
 - 连接时长、最后推送时间、下次重连延迟
 - MQTT 和巴法云连接状态
+
+## Webhook 与 WebSocket 推送
+
+两条出口共用同一份快照格式，配置写在 `config.yaml`（`config.yaml.example` 有完整示例），
+启用后在服务启动时自动运行、停止时自动收尾。`devices` 过滤省略 / `[]` / `["*"]` 表示全部设备；
+只允许引用配置中存在的设备 id，写错会在启动或保存配置时直接报错。
+
+### 定时 Webhook
+
+```yaml
+webhook:
+  enabled: true
+  interval: 10.0          # 推送周期（秒）
+  timeout: 5.0            # 单次请求超时（秒）
+  targets:
+    - url: "http://127.0.0.1:8080/webhook"
+      headers:
+        Authorization: "Bearer xxx"
+      devices: ["default"]        # 可选；只推 primary
+    - "https://example.com/hook"  # 也可直接写 URL 字符串
+```
+
+启动后立即推一次，之后每 `interval` 秒向每个目标 POST JSON；单个目标失败只记日志并计入失败统计，
+不影响其它目标，下一轮自动重试。
+
+### WebSocket 服务端
+
+```yaml
+websocket:
+  enabled: true
+  interval: 1.0           # 广播周期（秒）
+  servers:
+    - host: "0.0.0.0"
+      port: 8765
+      path: "/ws"
+      devices: ["default"]        # 可选
+    - host: "0.0.0.0"
+      port: 8766
+      path: "/ws"
+```
+
+可同时监听多个端口/路径；每个端口独立运行，某个端口被占用只跳过该实例、不影响其它实例。
+客户端连上立刻收到一帧当前快照，之后每 `interval` 秒收到最新快照；也可发送：
+
+- `{"type": "get_state"}` —— 立即拉取一帧快照
+- `{"type": "ping"}` —— 返回 `{"type": "pong", "timestamp": ...}`
+
+### 快照 JSON 格式
+
+```json
+{
+  "type": "charger_state",
+  "schema": 1,
+  "timestamp": 1764000000000,
+  "devices": [
+    {
+      "device_id": "default",
+      "name": "客厅充电器",
+      "mac": "AA:BB:CC:DD:EE:01",
+      "topic_prefix": "cuktech/charger",
+      "connected": true,
+      "authenticated": true,
+      "ports": {
+        "1": {"voltage": 20.0, "current": 2.0, "power": 40.0,
+              "active": true, "protocol": "PD", "enabled": true}
+      },
+      "settings": {},
+      "protocol_extend": 0,
+      "protocol_switches": {},
+      "device_model": "",
+      "firmware_version": ""
+    }
+  ]
+}
+```
+
+`timestamp` 为毫秒级 Unix 时间；`ports` 的键为 port id（1-4 对应 c1/c2/c3/a），
+字段与 `/api/status` 一致。
 
 ## HTTP API
 

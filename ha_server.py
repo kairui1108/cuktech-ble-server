@@ -38,6 +38,9 @@ from energy import MAX_LIMIT_WH, LIMIT_MODES
 from history import PortHistory, DeviceHistory
 from log_utils import install_log_filter
 from bemfa_client import BemfaClient, MSG_ON, MSG_OFF
+from push_service import (
+    WebhookDispatcher, WebSocketServerManager, build_snapshot,
+)
 
 
 def _load_xiaomi_cloud():
@@ -640,6 +643,14 @@ class Server:
         self._xiaomi_sessions: dict[str, dict] = {}
         self._start_time = time.time()
         self.bemfa: BemfaClient | None = None
+        # 定向推送出口：webhook（定时 POST 到 1..N 个 URL）与 WebSocket 服务端
+        # （1..N 个独立端口定时广播）。构造在这里、启动/停止由 on_startup /
+        # on_shutdown 驱动；provider 显式走 registry，不依赖请求上下文。
+        self._push_provider = lambda devices=None: build_snapshot(self.registry, devices)
+        self.webhook_dispatcher = WebhookDispatcher(
+            self.config.webhook, self._push_provider)
+        self.ws_manager = WebSocketServerManager(
+            self.config.websocket, self._push_provider)
         # (device_id, port) → 巴法云实体 id 的映射，`setup_bemfa` 装配时落一次。
         # `_bemfa_publish` 走它而不是每次现算：自定义实体表后"哪个实体绑哪个口"只有
         # 装好的那份 plan 说得准（派生规则只是兜底）。
@@ -1624,6 +1635,36 @@ class Server:
         score = round(dc_score * 0.6 + pf_score * 0.4)
         return {"score": score, "uptime": uptime, "disconnects": self._mqtt_disconnect_count,
                 "publish_failures": self._mqtt_publish_failures}
+
+    async def setup_push_services(self) -> None:
+        """启动 webhook 定时推送与 WebSocket 服务端（由 on_startup 调用）。"""
+        dispatcher = getattr(self, "webhook_dispatcher", None)
+        if dispatcher is None and getattr(self, "registry", None) is not None:
+            dispatcher = WebhookDispatcher(
+                self.config.webhook,
+                lambda devices=None: build_snapshot(self.registry, devices))
+            self.webhook_dispatcher = dispatcher
+        if dispatcher is not None:
+            await dispatcher.start()
+        ws_manager = getattr(self, "ws_manager", None)
+        if ws_manager is None and getattr(self, "registry", None) is not None:
+            ws_manager = WebSocketServerManager(
+                self.config.websocket,
+                lambda devices=None: build_snapshot(self.registry, devices))
+            self.ws_manager = ws_manager
+        if ws_manager is not None:
+            await ws_manager.start()
+
+    async def stop_push_services(self) -> None:
+        """停止推送任务/WebSocket 服务端（由 on_shutdown 调用）。"""
+        dispatcher = getattr(self, "webhook_dispatcher", None)
+        if dispatcher is not None:
+            with contextlib.suppress(Exception):
+                await dispatcher.stop()
+        ws_manager = getattr(self, "ws_manager", None)
+        if ws_manager is not None:
+            with contextlib.suppress(Exception):
+                await ws_manager.stop()
 
     async def handle_status(self, request):
         device_id = self.current_device_id()
@@ -2625,6 +2666,51 @@ class Server:
             return "****"
         return val[:4] + "****" + val[-4:]
 
+    @staticmethod
+    def _restore_masked_webhook_headers(old_targets, new_targets):
+        """把新 targets 里的打码 header 值按 url（消费式）换回旧明文。
+
+        只按 url 匹配、不按位置兜底：用户把目标改到新地址时，旧目标的鉴权头
+        不该被静默带过去。找不到旧值且值里含 ``****`` 的键直接删掉——绝不能把
+        字面量 "****" 当真实请求头写进 YAML 并推给目标。
+        """
+        def _headers_of(target):
+            if not isinstance(target, dict):
+                return {}
+            h = target.get("headers")
+            return h if isinstance(h, dict) else {}
+
+        old_by_url: dict = {}
+        for old in old_targets or []:
+            if not isinstance(old, dict):
+                continue
+            url = str(old.get("url") or "").strip()
+            old_by_url.setdefault(url, []).append(_headers_of(old))
+
+        result = []
+        for item in new_targets:
+            if not isinstance(item, dict):
+                result.append(item)
+                continue
+            headers = item.get("headers")
+            if not isinstance(headers, dict):
+                result.append(item)
+                continue
+            url = str(item.get("url") or "").strip()
+            candidates = old_by_url.get(url)
+            old_headers = candidates.pop(0) if candidates else {}
+            cleaned = {}
+            for key, value in headers.items():
+                if isinstance(value, str) and "****" in value:
+                    if key in old_headers and isinstance(old_headers[key], str):
+                        cleaned[key] = old_headers[key]
+                else:
+                    cleaned[key] = value
+            new_item = dict(item)
+            new_item["headers"] = cleaned
+            result.append(new_item)
+        return result
+
     async def handle_config_get(self, request):
         """GET /api/config — return current config with masked sensitive fields."""
         cfg = self.config
@@ -2676,6 +2762,28 @@ class Server:
                     "history_retention_days": cfg.server.history_retention_days,
                     "session_retention_days": cfg.server.session_retention_days,
                 },
+                "webhook": {
+                    "enabled": cfg.webhook.enabled,
+                    "interval": cfg.webhook.interval,
+                    "timeout": cfg.webhook.timeout,
+                    "targets": [{
+                        "url": t.url,
+                        # 请求头常带鉴权凭据：与 token/password 同口径脱敏。
+                        # 保存时服务端按 url/位置把打码值换回盘上的明文。
+                        "headers": {k: self._mask(v) for k, v in (t.headers or {}).items()},
+                        "devices": list(t.devices or []),
+                    } for t in (cfg.webhook.targets or [])],
+                },
+                "websocket": {
+                    "enabled": cfg.websocket.enabled,
+                    "interval": cfg.websocket.interval,
+                    "servers": [{
+                        "host": s.host,
+                        "port": s.port,
+                        "path": s.path,
+                        "devices": list(s.devices or []),
+                    } for s in (cfg.websocket.servers or [])],
+                },
                 # 设备卡片数据源（§3.12 config.html）：primary 恒在第一位且
                 # `is_primary=True`（前端据此禁用删除按钮）。敏感字段照旧打码。
                 # `bemfa` 是 `bemfa_<port>:` 覆盖项（§3.11）：配置页只编辑
@@ -2721,14 +2829,28 @@ class Server:
             devices_payload = config_data.get("devices")
             unified_devices = _is_unified_devices(devices_payload)
 
+            # Webhook 请求头在 GET 时脱敏；保存若原样回传打码值，按目标
+            # url（优先）与位置从盘上旧配置恢复明文，否则一次网页保存就把
+            # Authorization 写成 "****"。
+            incoming_webhook = config_data.get("webhook")
+            if isinstance(incoming_webhook, dict) and isinstance(
+                    incoming_webhook.get("targets"), list):
+                old_webhook = existing.get("webhook")
+                old_targets = (old_webhook.get("targets")
+                               if isinstance(old_webhook, dict) else None) or []
+                restored = self._restore_masked_webhook_headers(
+                    old_targets, incoming_webhook["targets"])
+                config_data = {**config_data, "webhook": {
+                    **incoming_webhook, "targets": restored}}
+
             # Merge — skip masked placeholder values (****)
             SENSITIVE_KEYS = {"token", "ble_key", "password", "uid"}
-            for section in ("ble", "mqtt", "bemfa", "server"):
+            for section in ("ble", "mqtt", "bemfa", "server", "webhook", "websocket"):
                 if section not in config_data:
                     continue
                 if section == "ble" and unified_devices:
                     continue          # A 形统一数组在 _apply_devices_payload 里落 ble:
-                if section not in existing:
+                if not isinstance(existing.get(section), dict):
                     existing[section] = {}
                 for k, v in config_data[section].items():
                     if k in SENSITIVE_KEYS and v and "****" in str(v):
@@ -3818,6 +3940,7 @@ async def on_startup(app_):
             s.setup_mqtt_subscriptions()
         if s.config.bemfa.enabled:
             await s.setup_bemfa()
+        await s.setup_push_services()
         for rt in s.registry:
             # rt.task 只由 supervisor 创建/持有（取代原 Server._ble_task）
             rt.supervisor.start()
@@ -3851,6 +3974,8 @@ async def on_shutdown(app_):
     for rt in s.registry:
         with contextlib.suppress(Exception):
             rt.manager.close_active_sessions(END_REASON_SHUTDOWN)
+    if hasattr(s, "stop_push_services"):
+        await s.stop_push_services()
     if s.bemfa:
         try:
             await asyncio.wait_for(s.bemfa.stop(), timeout=3.0)

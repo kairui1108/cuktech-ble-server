@@ -67,3 +67,36 @@ bemfa:
   #   - { name: "客厅 C1", device: "default", port: c1 }
   #   - { name: "书桌 C1", device: "desk",    port: c1 }
   #   - { name: "客厅总开关", device: "default", port: ble }
+
+
+# ── 定时 Webhook 推送（可选）─────────────────────────────────────────────────
+# 按 interval 秒向 targets 里的每个 HTTP(S) 地址 POST 一份充电器 JSON 快照。
+# 单个目标失败只记日志，不影响其它目标，下一轮自动重试。
+webhook:
+  enabled: false
+  interval: 10.0          # 推送周期（秒）
+  timeout: 5.0            # 单次请求超时（秒）
+  targets: []
+  # targets:
+  #   - url: "http://127.0.0.1:8080/webhook"
+  #     headers:                     # 可选自定义请求头（如鉴权）
+  #       Authorization: "Bearer xxx"
+  #     devices: ["default"]         # 可选设备过滤；省略或 [] / ["*"] = 全部设备
+  #   - "https://example.com/charger-hook"   # 也可直接写 URL 字符串
+
+# ── WebSocket 服务端（可选）──────────────────────────────────────────────────
+# 启动一个或多个独立端口的 WebSocket 服务端来提供充电器数据。
+# 客户端连接后立即收到当前快照，之后按 interval 秒广播；也可发送
+# {"type": "get_state"} 主动拉取，或 {"type": "ping"} 测活。
+websocket:
+  enabled: false
+  interval: 1.0           # 广播周期（秒）
+  servers: []
+  # servers:
+  #   - host: "0.0.0.0"
+  #     port: 8765
+  #     path: "/ws"
+  #     devices: ["default"]         # 可选设备过滤；省略或 [] / ["*"] = 全部设备
+  #   - host: "0.0.0.0"
+  #     port: 8766
+  #     path: "/ws"
