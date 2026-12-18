@@ -258,11 +258,47 @@ class BemfaConfig:
 
 
 @dataclass
+class WebhookTargetConfig:
+    """一个 webhook 推送目标。`devices` 为空 = 推送全部设备。"""
+    url: str = ""
+    headers: dict = field(default_factory=dict)
+    devices: list = field(default_factory=list)
+
+
+@dataclass
+class WebhookConfig:
+    """定时向一个或多个 HTTP(S) 端点推送充电器快照。"""
+    enabled: bool = False
+    interval: float = 10.0
+    timeout: float = 5.0
+    targets: list = field(default_factory=list)
+
+
+@dataclass
+class WebSocketServerConfig:
+    """一个独立的 WebSocket 服务端（监听独立 host/port）。"""
+    host: str = "0.0.0.0"
+    port: int = 8765
+    path: str = "/ws"
+    devices: list = field(default_factory=list)   # 空 = 全部设备
+
+
+@dataclass
+class WebSocketConfig:
+    """一个或多个 WebSocket 服务端，定时广播充电器快照。"""
+    enabled: bool = False
+    interval: float = 1.0
+    servers: list = field(default_factory=list)
+
+
+@dataclass
 class Config:
     ble: BLEConfig = field(default_factory=BLEConfig)
     mqtt: MQTTConfig = field(default_factory=MQTTConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
     bemfa: BemfaConfig = field(default_factory=BemfaConfig)
+    webhook: WebhookConfig = field(default_factory=WebhookConfig)
+    websocket: WebSocketConfig = field(default_factory=WebSocketConfig)
     # 附加设备（`devices:` 节）。**不含 primary**：primary 永远由 `ble:` 节合成，
     # 所以 `devices` 为空列表 = 单设备部署，行为与改造前 100% 一致。
     devices: list = field(default_factory=list)
@@ -426,7 +462,12 @@ def config_from_mapping(ycfg: dict) -> Config:
     )
 
     devices = _parse_devices(ycfg, ble)
-    cfg = Config(ble=ble, mqtt=mqtt, server=server, bemfa=bemfa, devices=devices)
+    known_device_ids = {PRIMARY_DEVICE_ID} | {d.device_id for d in devices if d.device_id}
+    webhook = _parse_webhook_config(ycfg.get("webhook"), known_device_ids)
+    websocket = _parse_websocket_config(
+        ycfg.get("websocket"), known_device_ids, main_http_port=server.port)
+    cfg = Config(ble=ble, mqtt=mqtt, server=server, bemfa=bemfa,
+                 webhook=webhook, websocket=websocket, devices=devices)
     validate_device_specs(cfg)
     validate_bemfa_entities(cfg)
     return cfg
@@ -593,3 +634,178 @@ def validate_bemfa_entities(cfg: Config) -> None:
             raise ValueError(
                 f"配置错误：`bemfa.entities[{idx}]` 指向的设备 `{device}` 不存在"
                 f"（已配置的设备：{', '.join(sorted(known))}）")
+
+
+# ── Webhook / WebSocket 推送配置：解析与校验 ──
+
+def _parse_bool_config(value, where: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off", ""):
+            return False
+    raise ValueError(f"配置错误：`{where}` 必须是布尔值")
+
+
+def _parse_positive_float(value, default: float, where: str) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"配置错误：`{where}` 必须是正数")
+    try:
+        number = float(value)
+    except (ValueError, TypeError) as e:
+        raise ValueError(f"配置错误：`{where}` 必须是正数（{e}）") from None
+    if not (number > 0) or number != number or number == float("inf"):
+        raise ValueError(f"配置错误：`{where}` 必须大于 0")
+    return number
+
+
+def _parse_device_filter(raw, known_ids: set, where: str) -> list:
+    """解析设备过滤列表。空/省略 = 全部设备；`["*"]` 也等价全部。"""
+    if raw in (None, ""):
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raise ValueError(f"配置错误：`{where}` 必须是设备 id 列表")
+    if not raw:
+        return []
+    out: list = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"配置错误：`{where}[{idx}]` 必须是非空设备 id")
+        dev = item.strip()
+        if dev == "*":
+            if len(raw) != 1:
+                raise ValueError(f"配置错误：`{where}` 里 `*` 不能与具体设备混用")
+            return ["*"]
+        if dev not in known_ids:
+            raise ValueError(
+                f"配置错误：`{where}` 指向未知设备 `{dev}`"
+                f"（已配置的设备：{', '.join(sorted(known_ids))}）")
+        if dev not in out:
+            out.append(dev)
+    return out
+
+
+def _parse_headers(raw, where: str) -> dict:
+    if raw in (None, ""):
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"配置错误：`{where}` 必须是映射")
+    headers: dict = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"配置错误：`{where}` 的键必须是非空字符串")
+        headers[key.strip()] = str(value)
+    return headers
+
+
+def _validate_webhook_url(url: str, where: str) -> str:
+    from urllib.parse import urlsplit
+    clean = (url or "").strip()
+    parts = urlsplit(clean)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError(
+            f"配置错误：`{where}` 的 url 非法（{url or '空'}），"
+            "必须是 http:// 或 https:// 开头的完整地址")
+    return clean
+
+
+def _parse_webhook_config(raw, known_ids: set) -> WebhookConfig:
+    where = "webhook"
+    if raw in (None, ""):
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("配置错误：`webhook` 必须是映射")
+    enabled = _parse_bool_config(raw.get("enabled", False), "webhook.enabled")
+    interval = _parse_positive_float(raw.get("interval"), 10.0, "webhook.interval")
+    timeout = _parse_positive_float(raw.get("timeout"), 5.0, "webhook.timeout")
+
+    targets_raw = raw.get("targets")
+    if targets_raw in (None, ""):
+        targets_raw = []
+    if not isinstance(targets_raw, list):
+        raise ValueError("配置错误：`webhook.targets` 必须是列表（每项一个推送目标）")
+    targets: list = []
+    for idx, item in enumerate(targets_raw):
+        item_where = f"webhook.targets[{idx}]"
+        if isinstance(item, str):
+            item = {"url": item}
+        if not isinstance(item, dict):
+            raise ValueError(f"配置错误：`{item_where}` 必须是映射（url/headers/devices）")
+        url = _validate_webhook_url(item.get("url", ""), item_where)
+        headers = _parse_headers(item.get("headers"), f"{item_where}.headers")
+        devices = _parse_device_filter(
+            item.get("devices"), known_ids, f"{item_where}.devices")
+        targets.append(WebhookTargetConfig(url=url, headers=headers, devices=devices))
+
+    if enabled and not targets:
+        raise ValueError("配置错误：启用了 `webhook` 但未配置任何 `webhook.targets`")
+    return WebhookConfig(enabled=enabled, interval=interval, timeout=timeout,
+                         targets=targets)
+
+
+def _parse_websocket_config(raw, known_ids: set, *, main_http_port: int) -> WebSocketConfig:
+    where = "websocket"
+    if raw in (None, ""):
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("配置错误：`websocket` 必须是映射")
+    enabled = _parse_bool_config(raw.get("enabled", False), "websocket.enabled")
+    interval = _parse_positive_float(raw.get("interval"), 1.0, "websocket.interval")
+
+    servers_raw = raw.get("servers")
+    if servers_raw in (None, ""):
+        servers_raw = []
+    if not isinstance(servers_raw, list):
+        raise ValueError("配置错误：`websocket.servers` 必须是列表（每项一个服务端）")
+    servers: list = []
+    seen_ports: dict = {}
+    for idx, item in enumerate(servers_raw):
+        item_where = f"websocket.servers[{idx}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"配置错误：`{item_where}` 必须是映射（host/port/path）")
+        host = str(item.get("host") or "0.0.0.0").strip() or "0.0.0.0"
+        port_raw = item.get("port", 8765)
+        if isinstance(port_raw, bool):
+            raise ValueError(f"配置错误：`{item_where}.port` 必须是 1-65535 的整数")
+        try:
+            port = int(port_raw)
+            if str(port_raw).strip() != str(port) and not isinstance(port_raw, int):
+                raise ValueError
+        except (ValueError, TypeError):
+            raise ValueError(
+                f"配置错误：`{item_where}.port` 必须是 1-65535 的整数") from None
+        if not 1 <= port <= 65535:
+            raise ValueError(
+                f"配置错误：`{item_where}.port` 必须是 1-65535 的整数（收到 {port}）")
+        if port == main_http_port:
+            raise ValueError(
+                f"配置错误：`{item_where}.port`（{port}）与主 HTTP 服务端口冲突")
+        if port in seen_ports:
+            raise ValueError(
+                f"配置错误：`{item_where}.port`（{port}）与 "
+                f"`websocket.servers[{seen_ports[port]}].port` 重复")
+        seen_ports[port] = idx
+        path = str(item.get("path") or "/ws").strip() or "/ws"
+        if not path.startswith("/"):
+            path = "/" + path
+        if len(path) > 1:
+            path = path.rstrip("/") or "/"
+        if "{" in path or "}" in path or " " in path:
+            raise ValueError(
+                f"配置错误：`{item_where}.path` 非法（{path}），不能包含空格或花括号")
+        devices = _parse_device_filter(
+            item.get("devices"), known_ids, f"{item_where}.devices")
+        servers.append(WebSocketServerConfig(host=host, port=port, path=path, devices=devices))
+
+    if enabled and not servers:
+        raise ValueError("配置错误：启用了 `websocket` 但未配置任何 `websocket.servers`")
+    return WebSocketConfig(enabled=enabled, interval=interval, servers=servers)
