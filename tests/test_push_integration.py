@@ -173,3 +173,62 @@ class TestConfigSavePassThrough:
             assert resp.status == 400
             assert "重复" in json.loads(resp.body)["error"]
             assert Path(env.config_path).read_text() == before
+
+
+async def test_config_get_exposes_masked_webhook_and_save_restores_headers(
+        monkeypatch):
+    import ha_server
+    import yaml
+    from config import WebhookConfig, WebhookTargetConfig
+
+    async with golden_env(mqtt_enabled=False) as env:
+        server = env.server
+        monkeypatch.setattr(server, "_delayed_restart",
+                            lambda: asyncio.sleep(0))
+        targets = [{
+            "url": "http://127.0.0.1:9000/hook",
+            "headers": {"Authorization": "Bearer secret-token",
+                        "X-Short": "short"},
+            "devices": [],
+        }]
+        server.config.webhook = WebhookConfig(
+            enabled=True, interval=5.0, timeout=2.0,
+            targets=[WebhookTargetConfig(**targets[0])])
+        cfg_path = Path(env.config_path)
+        existing = yaml.safe_load(cfg_path.read_text())
+        existing["webhook"] = {
+            "enabled": True, "interval": 5.0, "timeout": 2.0, "targets": targets,
+        }
+        cfg_path.write_text(yaml.safe_dump(existing))
+
+        resp = await server.handle_config_get(mock_request("GET", "/api/config"))
+        body = json.loads(resp.body)
+        wh = body["config"]["webhook"]
+        assert wh["enabled"] is True
+        assert wh["targets"][0]["url"] == "http://127.0.0.1:9000/hook"
+        assert wh["targets"][0]["devices"] == []
+        masked = wh["targets"][0]["headers"]
+        assert "****" in masked["Authorization"]
+        assert masked["Authorization"] != "Bearer secret-token"
+        assert masked["X-Short"] == "****"
+        assert body["config"]["websocket"]["servers"] == []
+
+        # 原样回传 GET 拿到的配置（仅改 interval）：header 明文必须从盘上恢复
+        req = mock_request("POST", "/api/config")
+
+        async def _json():
+            return {"config": {"webhook": {**wh, "interval": 7.0}}}
+        req.json = _json
+        resp = await server.handle_config_save(req)
+        assert resp.status == 200, resp.body
+        saved = yaml.safe_load(cfg_path.read_text())["webhook"]
+        assert saved["interval"] == 7.0
+        assert saved["targets"][0]["headers"] == {
+            "Authorization": "Bearer secret-token", "X-Short": "short"}
+
+        # 新目标上残留的打码值没有旧值可恢复 → 丢弃，不写 "****" 到 YAML
+        restored = ha_server.Server._restore_masked_webhook_headers(
+            [{"url": "http://old", "headers": {"Authorization": "Bearer real"}}],
+            [{"url": "http://new",
+              "headers": {"Authorization": "****", "X-New": "ok"}}])
+        assert restored[0]["headers"] == {"X-New": "ok"}

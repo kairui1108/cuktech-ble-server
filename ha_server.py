@@ -2666,6 +2666,51 @@ class Server:
             return "****"
         return val[:4] + "****" + val[-4:]
 
+    @staticmethod
+    def _restore_masked_webhook_headers(old_targets, new_targets):
+        """把新 targets 里的打码 header 值按 url（消费式）换回旧明文。
+
+        只按 url 匹配、不按位置兜底：用户把目标改到新地址时，旧目标的鉴权头
+        不该被静默带过去。找不到旧值且值里含 ``****`` 的键直接删掉——绝不能把
+        字面量 "****" 当真实请求头写进 YAML 并推给目标。
+        """
+        def _headers_of(target):
+            if not isinstance(target, dict):
+                return {}
+            h = target.get("headers")
+            return h if isinstance(h, dict) else {}
+
+        old_by_url: dict = {}
+        for old in old_targets or []:
+            if not isinstance(old, dict):
+                continue
+            url = str(old.get("url") or "").strip()
+            old_by_url.setdefault(url, []).append(_headers_of(old))
+
+        result = []
+        for item in new_targets:
+            if not isinstance(item, dict):
+                result.append(item)
+                continue
+            headers = item.get("headers")
+            if not isinstance(headers, dict):
+                result.append(item)
+                continue
+            url = str(item.get("url") or "").strip()
+            candidates = old_by_url.get(url)
+            old_headers = candidates.pop(0) if candidates else {}
+            cleaned = {}
+            for key, value in headers.items():
+                if isinstance(value, str) and "****" in value:
+                    if key in old_headers and isinstance(old_headers[key], str):
+                        cleaned[key] = old_headers[key]
+                else:
+                    cleaned[key] = value
+            new_item = dict(item)
+            new_item["headers"] = cleaned
+            result.append(new_item)
+        return result
+
     async def handle_config_get(self, request):
         """GET /api/config — return current config with masked sensitive fields."""
         cfg = self.config
@@ -2717,6 +2762,28 @@ class Server:
                     "history_retention_days": cfg.server.history_retention_days,
                     "session_retention_days": cfg.server.session_retention_days,
                 },
+                "webhook": {
+                    "enabled": cfg.webhook.enabled,
+                    "interval": cfg.webhook.interval,
+                    "timeout": cfg.webhook.timeout,
+                    "targets": [{
+                        "url": t.url,
+                        # 请求头常带鉴权凭据：与 token/password 同口径脱敏。
+                        # 保存时服务端按 url/位置把打码值换回盘上的明文。
+                        "headers": {k: self._mask(v) for k, v in (t.headers or {}).items()},
+                        "devices": list(t.devices or []),
+                    } for t in (cfg.webhook.targets or [])],
+                },
+                "websocket": {
+                    "enabled": cfg.websocket.enabled,
+                    "interval": cfg.websocket.interval,
+                    "servers": [{
+                        "host": s.host,
+                        "port": s.port,
+                        "path": s.path,
+                        "devices": list(s.devices or []),
+                    } for s in (cfg.websocket.servers or [])],
+                },
                 # 设备卡片数据源（§3.12 config.html）：primary 恒在第一位且
                 # `is_primary=True`（前端据此禁用删除按钮）。敏感字段照旧打码。
                 # `bemfa` 是 `bemfa_<port>:` 覆盖项（§3.11）：配置页只编辑
@@ -2761,6 +2828,20 @@ class Server:
             # 又让"清空主设备"退化成"什么都不做"。
             devices_payload = config_data.get("devices")
             unified_devices = _is_unified_devices(devices_payload)
+
+            # Webhook 请求头在 GET 时脱敏；保存若原样回传打码值，按目标
+            # url（优先）与位置从盘上旧配置恢复明文，否则一次网页保存就把
+            # Authorization 写成 "****"。
+            incoming_webhook = config_data.get("webhook")
+            if isinstance(incoming_webhook, dict) and isinstance(
+                    incoming_webhook.get("targets"), list):
+                old_webhook = existing.get("webhook")
+                old_targets = (old_webhook.get("targets")
+                               if isinstance(old_webhook, dict) else None) or []
+                restored = self._restore_masked_webhook_headers(
+                    old_targets, incoming_webhook["targets"])
+                config_data = {**config_data, "webhook": {
+                    **incoming_webhook, "targets": restored}}
 
             # Merge — skip masked placeholder values (****)
             SENSITIVE_KEYS = {"token", "ble_key", "password", "uid"}
