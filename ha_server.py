@@ -38,6 +38,9 @@ from energy import MAX_LIMIT_WH, LIMIT_MODES
 from history import PortHistory, DeviceHistory
 from log_utils import install_log_filter
 from bemfa_client import BemfaClient, MSG_ON, MSG_OFF
+from push_service import (
+    WebhookDispatcher, WebSocketServerManager, build_snapshot,
+)
 
 
 def _load_xiaomi_cloud():
@@ -640,6 +643,14 @@ class Server:
         self._xiaomi_sessions: dict[str, dict] = {}
         self._start_time = time.time()
         self.bemfa: BemfaClient | None = None
+        # 定向推送出口：webhook（定时 POST 到 1..N 个 URL）与 WebSocket 服务端
+        # （1..N 个独立端口定时广播）。构造在这里、启动/停止由 on_startup /
+        # on_shutdown 驱动；provider 显式走 registry，不依赖请求上下文。
+        self._push_provider = lambda devices=None: build_snapshot(self.registry, devices)
+        self.webhook_dispatcher = WebhookDispatcher(
+            self.config.webhook, self._push_provider)
+        self.ws_manager = WebSocketServerManager(
+            self.config.websocket, self._push_provider)
         # (device_id, port) → 巴法云实体 id 的映射，`setup_bemfa` 装配时落一次。
         # `_bemfa_publish` 走它而不是每次现算：自定义实体表后"哪个实体绑哪个口"只有
         # 装好的那份 plan 说得准（派生规则只是兜底）。
@@ -1624,6 +1635,36 @@ class Server:
         score = round(dc_score * 0.6 + pf_score * 0.4)
         return {"score": score, "uptime": uptime, "disconnects": self._mqtt_disconnect_count,
                 "publish_failures": self._mqtt_publish_failures}
+
+    async def setup_push_services(self) -> None:
+        """启动 webhook 定时推送与 WebSocket 服务端（由 on_startup 调用）。"""
+        dispatcher = getattr(self, "webhook_dispatcher", None)
+        if dispatcher is None and getattr(self, "registry", None) is not None:
+            dispatcher = WebhookDispatcher(
+                self.config.webhook,
+                lambda devices=None: build_snapshot(self.registry, devices))
+            self.webhook_dispatcher = dispatcher
+        if dispatcher is not None:
+            await dispatcher.start()
+        ws_manager = getattr(self, "ws_manager", None)
+        if ws_manager is None and getattr(self, "registry", None) is not None:
+            ws_manager = WebSocketServerManager(
+                self.config.websocket,
+                lambda devices=None: build_snapshot(self.registry, devices))
+            self.ws_manager = ws_manager
+        if ws_manager is not None:
+            await ws_manager.start()
+
+    async def stop_push_services(self) -> None:
+        """停止推送任务/WebSocket 服务端（由 on_shutdown 调用）。"""
+        dispatcher = getattr(self, "webhook_dispatcher", None)
+        if dispatcher is not None:
+            with contextlib.suppress(Exception):
+                await dispatcher.stop()
+        ws_manager = getattr(self, "ws_manager", None)
+        if ws_manager is not None:
+            with contextlib.suppress(Exception):
+                await ws_manager.stop()
 
     async def handle_status(self, request):
         device_id = self.current_device_id()
@@ -2723,12 +2764,12 @@ class Server:
 
             # Merge — skip masked placeholder values (****)
             SENSITIVE_KEYS = {"token", "ble_key", "password", "uid"}
-            for section in ("ble", "mqtt", "bemfa", "server"):
+            for section in ("ble", "mqtt", "bemfa", "server", "webhook", "websocket"):
                 if section not in config_data:
                     continue
                 if section == "ble" and unified_devices:
                     continue          # A 形统一数组在 _apply_devices_payload 里落 ble:
-                if section not in existing:
+                if not isinstance(existing.get(section), dict):
                     existing[section] = {}
                 for k, v in config_data[section].items():
                     if k in SENSITIVE_KEYS and v and "****" in str(v):
@@ -3818,6 +3859,7 @@ async def on_startup(app_):
             s.setup_mqtt_subscriptions()
         if s.config.bemfa.enabled:
             await s.setup_bemfa()
+        await s.setup_push_services()
         for rt in s.registry:
             # rt.task 只由 supervisor 创建/持有（取代原 Server._ble_task）
             rt.supervisor.start()
@@ -3851,6 +3893,8 @@ async def on_shutdown(app_):
     for rt in s.registry:
         with contextlib.suppress(Exception):
             rt.manager.close_active_sessions(END_REASON_SHUTDOWN)
+    if hasattr(s, "stop_push_services"):
+        await s.stop_push_services()
     if s.bemfa:
         try:
             await asyncio.wait_for(s.bemfa.stop(), timeout=3.0)

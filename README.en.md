@@ -22,6 +22,7 @@ Standalone BLE server for connecting CUKTECH chargers and pushing real-time data
 - **SQLite History**: Persistent port data with statistics and CSV export
 - **Annual charging heatmap**: GitHub-contribution-style daily energy for the last year (365-day retention) in the energy card's Calendar tab
 - **BLE Connection Quality**: Real-time scoring (0-100) with decrypt rate, notification response, stability metrics
+- **Webhook / WebSocket output**: Periodically POST charger snapshots to one or more HTTP(S) endpoints, or expose one or more WebSocket servers on dedicated ports
 - **Environment Check**: `check_env.sh` for system compatibility
 
 ## Requirements
@@ -284,6 +285,75 @@ keeps only business events. To debug requests:
 - Switches removed from the config are also deleted from the Bemfa cloud on next start
   (no dead switches left in the voice assistant)
 - 6 theme options
+
+## Webhook and WebSocket Output
+
+Both outputs share one snapshot format and are configured in `config.yaml` (see
+`config.yaml.example`). They start with the server and shut down cleanly with it.
+`devices` filters accept omitted / `[]` / `["*"]` for all devices; unknown device ids are
+rejected at startup and config-save validation.
+
+### Scheduled Webhook
+
+```yaml
+webhook:
+  enabled: true
+  interval: 10.0
+  timeout: 5.0
+  targets:
+    - url: "http://127.0.0.1:8080/webhook"
+      headers:
+        Authorization: "Bearer xxx"
+      devices: ["default"]
+    - "https://example.com/hook"
+```
+
+Pushes once immediately on startup, then POSTs JSON to every target every `interval`
+seconds. A failing target is logged and counted without blocking other targets; the next
+cycle retries automatically.
+
+### WebSocket Servers
+
+```yaml
+websocket:
+  enabled: true
+  interval: 1.0
+  servers:
+    - host: "0.0.0.0"
+      port: 8765
+      path: "/ws"
+      devices: ["default"]
+    - host: "0.0.0.0"
+      port: 8766
+      path: "/ws"
+```
+
+Each server listens on its own port/path; if one port cannot bind it is skipped without
+affecting the others. A client receives a snapshot immediately on connect, then a fresh
+snapshot every `interval` seconds. It can also send `{"type": "get_state"}` for an
+immediate snapshot or `{"type": "ping"}` for `{"type": "pong", "timestamp": ...}`.
+
+Snapshot shape:
+
+```json
+{
+  "type": "charger_state",
+  "schema": 1,
+  "timestamp": 1764000000000,
+  "devices": [
+    {
+      "device_id": "default", "name": "Living room", "mac": "AA:BB:CC:DD:EE:01",
+      "topic_prefix": "cuktech/charger", "connected": true,
+      "authenticated": true, "ports": {}, "settings": {},
+      "protocol_extend": 0, "protocol_switches": {},
+      "device_model": "", "firmware_version": ""
+    }
+  ]
+}
+```
+
+`timestamp` is Unix milliseconds; `ports` keys are port ids (1-4 = c1/c2/c3/a) and
+fields match `/api/status`.
 
 ## MQTT Topics
 
