@@ -411,6 +411,52 @@ body.light .device-card-btn.danger:hover { background: rgba(208, 43, 30, 0.08); 
     border: 1px dashed var(--cfg-line-2); border-radius: 12px;
 }
 
+/* Webhook / WebSocket 推送目标列表：与巴法云开关表同形，复用卡片行语言 */
+.push-block { margin-top: 12px; }
+.push-actions {
+    display: flex; align-items: flex-start; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap; margin-bottom: 10px;
+}
+.push-row {
+    display: flex; flex-direction: column; gap: 8px;
+    padding: 10px; margin-bottom: 8px;
+    border: 1px solid var(--cfg-line-2); border-radius: 12px;
+    background: var(--cfg-raise);
+}
+.push-row-line { display: flex; align-items: center; gap: 8px; }
+.push-row-line .config-input,
+.push-row-line .config-select { flex: 1; width: auto; min-width: 0; }
+.push-row-line .push-port { flex: 0 0 116px; }
+.push-label { font-size: 11.5px; color: var(--text-dim); }
+.push-del {
+    flex: none; width: 34px; height: 34px; border-radius: 9px; cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    background: transparent; border: 1px solid var(--cfg-line-2);
+    color: var(--cfg-danger); font-size: 15px; line-height: 1;
+    -webkit-tap-highlight-color: transparent;
+}
+.push-del:hover { background: rgba(255, 107, 96, 0.12); border-color: rgba(255, 107, 96, 0.4); }
+.push-del:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.push-empty {
+    padding: 16px 12px; text-align: center;
+    font-size: 12px; line-height: 1.6; color: var(--text-dim);
+    border: 1px dashed var(--cfg-line-2); border-radius: 12px;
+}
+.push-devices {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+    font-size: 12px; color: var(--text-sub);
+}
+.push-devices label {
+    display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
+    user-select: none;
+}
+.push-devices input[type="checkbox"] { accent-color: var(--accent); }
+.push-textarea {
+    width: 100%; min-height: 62px; resize: vertical;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px; line-height: 1.5; text-align: left;
+}
+
 .mini-btn {
     min-height: 32px; padding: 6px 11px; border-radius: 9px;
     font-size: 12px; font-family: inherit; white-space: nowrap; cursor: pointer;

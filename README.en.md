@@ -285,6 +285,7 @@ keeps only business events. To debug requests:
 - Switches removed from the config are also deleted from the Bemfa cloud on next start
   (no dead switches left in the voice assistant)
 - 6 theme options
+- Webhook / WebSocket online config: one row per target/server with device filters, custom headers, enable toggles and intervals; applied on save & restart
 
 ## Webhook and WebSocket Output
 
